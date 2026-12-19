@@ -1,0 +1,33 @@
+# Salvalo come .github/workflows/tracker.yml nel repository (pubblico)
+name: amazon-tracker
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: amazon-tracker
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - run: pip install requests beautifulsoup4
+
+      - run: python tracker.py
+        env:
+          ASIN: "B0CLT54ZNZ"
+          AMAZON_DOMAIN: "www.amazon.it"
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          LOOP_SECONDS: "270"
+          INTERVAL_SECONDS: "40"
