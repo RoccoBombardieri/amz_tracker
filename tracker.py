@@ -13,6 +13,7 @@ Variabili d'ambiente:
 import os
 import random
 import re
+import sys
 import time
 from datetime import datetime, timezone
 
@@ -179,26 +180,25 @@ def parse_offers(html: str) -> list[dict]:
 def main() -> None:
     start = time.time()
     run_start = datetime.now(timezone.utc)
-    # Messaggio "Tracker attivo" una volta al giorno (~08:00 ora italiana in inverno)
-    heartbeat_due = run_start.hour == 7 and run_start.minute < 5
+    # Resoconto giornaliero (~08:00 ora italiana in inverno)
+    daily_report = run_start.hour == 7 and run_start.minute < 5
     seen: set[tuple] = set()
+    attempts = 0
     successes = 0
     debug_printed = False
     session, headers = make_session()
     print("client HTTP:", "curl_cffi (impronta Chrome)" if cffi_requests else "requests (curl_cffi non installato)")
+    print(f"avvio ciclo: {run_start:%H:%M:%S} UTC")
 
     while True:
         now = datetime.now(timezone.utc)
+        attempts += 1
         try:
             offers = parse_offers(fetch(session, headers))
             successes += 1
             print(f"{now:%H:%M:%S} offerte lette: {len(offers)}")
             for o in offers:
                 print(f"   {o['condition']!r} | {o['price_text']!r} | {o['seller']!r}")
-
-            if heartbeat_due:
-                notify(f"✅ Tracker attivo. Offerte lette ora: {len(offers)}")
-                heartbeat_due = False
 
             for o in offers:
                 if not WANTED.search(o["condition"].lower()):
@@ -231,10 +231,24 @@ def main() -> None:
             break
         time.sleep(max(5, INTERVAL + random.uniform(-5, 5)))
 
-    # Avviso solo se TUTTI i controlli del run sono falliti, al massimo una volta all'ora
-    if successes == 0 and run_start.minute < 5:
+    print(f"fine ciclo: {datetime.now(timezone.utc):%H:%M:%S} UTC, controlli riusciti {successes}/{attempts}")
+
+    # Resoconto giornaliero con la percentuale di controlli riusciti
+    if daily_report:
+        icon = "✅ Tracker attivo" if successes else "⚠️ Tracker cieco (Amazon blocca)"
+        notify(f"{icon}. Controlli riusciti in questo ciclo: {successes}/{attempts}")
+    # Avviso di cecità solo se tutti i controlli falliscono, e solo 2 volte al giorno
+    elif successes == 0 and run_start.minute < 5 and run_start.hour in (13, 19):
         notify("⚠️ Amazon sta bloccando tutte le richieste: il tracker è cieco.")
+
+    try:
+        session.close()
+    except Exception:
+        pass
 
 
 if __name__ == "__main__":
     main()
+    # Chiusura immediata: evita attese alla chiusura delle librerie di rete
+    sys.stdout.flush()
+    os._exit(0)
