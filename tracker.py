@@ -119,35 +119,19 @@ def notify(text: str) -> None:
         print("Telegram error:", exc)
 
 
-def new_session() -> requests.Session:
-    s = requests.Session()
-    s.headers.update(
-        {
-            "User-Agent": random.choice(USER_AGENTS),
-            "Accept-Language": "it-IT,it;q=0.9,en;q=0.5",
-            "Accept": "text/html,*/*;q=0.8",
-        }
-    )
-    return s
-
-
-def warm_up(session: requests.Session) -> None:
-    """Visita la pagina prodotto come farebbe un browser, per ottenere i cookie."""
-    try:
-        r = session.get(f"https://{DOMAIN}/dp/{ASIN}", timeout=20)
-        print(f"   warm-up pagina prodotto: HTTP {r.status_code}")
-    except requests.RequestException as exc:
-        print(f"   warm-up fallito: {exc}")
-
+HEADERS = {
+    "User-Agent": USER_AGENTS[0],
+    "Accept-Language": "it-IT,it;q=0.9,en;q=0.5",
+    "Accept": "text/html,*/*;q=0.8",
+    "Referer": f"https://{DOMAIN}/dp/{ASIN}",
+}
 
 _snippet_printed = False
 
 
 def fetch(session: requests.Session) -> str:
     global _snippet_printed
-    resp = session.get(
-        URL, headers={"Referer": f"https://{DOMAIN}/dp/{ASIN}"}, timeout=20
-    )
+    resp = session.get(URL, headers=HEADERS, timeout=20)
     body = resp.text
     if resp.status_code != 200 or "captcha" in body.lower():
         if not _snippet_printed:  # una sola volta per run, serve per la diagnosi
@@ -185,17 +169,14 @@ def main() -> None:
     heartbeat_due = run_start.hour == 7 and run_start.minute < 5
     seen: set[tuple] = set()
     successes = 0
-    blocks_in_row = 0
     debug_printed = False
-    session = new_session()
-    warm_up(session)
+    session = requests.Session()
 
     while True:
         now = datetime.now(timezone.utc)
         try:
             offers = parse_offers(fetch(session))
             successes += 1
-            blocks_in_row = 0
             print(f"{now:%H:%M:%S} offerte lette: {len(offers)}")
             for o in offers:
                 print(f"   {o['condition']!r} | {o['price_text']!r} | {o['seller']!r}")
@@ -228,11 +209,6 @@ def main() -> None:
                 )
         except Blocked as exc:
             print(f"{now:%H:%M:%S} bloccato: {exc}")
-            blocks_in_row += 1
-            if blocks_in_row >= 2:  # riparte da una sessione pulita
-                session = new_session()
-                warm_up(session)
-                blocks_in_row = 0
         except requests.RequestException as exc:
             print(f"{now:%H:%M:%S} errore di rete: {exc}")
 
