@@ -47,9 +47,17 @@ HEADERS = {
     "Referer": f"https://{DOMAIN}/dp/{ASIN}",
 }
 
+SELLER_LABELS = {"venditore", "venduto da", "sold by", "spedito da", "dispatches from"}
+PRICE_IN_TEXT = re.compile(r"\d[\d.\s\u00a0]*,\d{2}\s*€|€\s*\d[\d.,\s\u00a0]*")
+
 
 class Blocked(Exception):
     pass
+
+
+def clean(text: str) -> str:
+    """Comprime spazi, tab e a capo in un singolo spazio."""
+    return " ".join(text.split())
 
 
 def parse_price(text: str):
@@ -67,6 +75,35 @@ def parse_price(text: str):
         return float(s)
     except ValueError:
         return None
+
+
+def find_price(block) -> str:
+    # 1) testo nascosto "a-offscreen" che contiene un importo in euro
+    for el in block.select(".a-offscreen"):
+        t = clean(el.get_text())
+        if "€" in t or "EUR" in t:
+            return t
+    # 2) parte intera + decimali
+    whole = block.select_one(".a-price-whole")
+    if whole:
+        frac = block.select_one(".a-price-fraction")
+        w = clean(whole.get_text()).rstrip(",.")
+        return f"{w},{clean(frac.get_text())} €" if frac else f"{w} €"
+    # 3) ultima risorsa: cerca un importo nel testo del blocco
+    m = PRICE_IN_TEXT.search(clean(block.get_text(" ")))
+    return clean(m.group(0)) if m else ""
+
+
+def find_seller(block) -> str:
+    sold = block.select_one("#aod-offer-soldBy")
+    if not sold:
+        return "?"
+    link = sold.select_one("a")
+    if link and clean(link.get_text()):
+        return clean(link.get_text())
+    lines = [clean(x) for x in sold.get_text("\n").split("\n")]
+    lines = [x for x in lines if x and x.lower() not in SELLER_LABELS]
+    return lines[0] if lines else "?"
 
 
 def notify(text: str) -> None:
@@ -97,16 +134,14 @@ def parse_offers(html: str) -> list[dict]:
     offers = []
     for block in soup.select("#aod-pinned-offer, #aod-offer"):
         head = block.select_one("#aod-offer-heading")
-        condition = head.get_text(" ", strip=True) if head else ""
-        price_el = block.select_one(".a-price .a-offscreen")
-        price_text = price_el.get_text(strip=True) if price_el else "?"
-        seller = block.select_one("#aod-offer-soldBy a, #aod-offer-soldBy span.a-size-small")
+        price_text = find_price(block)
         offers.append(
             {
-                "condition": condition,
+                "condition": clean(head.get_text(" ")) if head else "",
                 "price_text": price_text,
                 "price": parse_price(price_text),
-                "seller": seller.get_text(strip=True) if seller else "?",
+                "seller": find_seller(block),
+                "html": str(block),
             }
         )
     return offers
@@ -117,6 +152,7 @@ def main() -> None:
     start = time.time()
     seen: set[tuple] = set()
     first = True
+    debug_printed = False
 
     while True:
         now = datetime.now(timezone.utc)
@@ -124,7 +160,7 @@ def main() -> None:
             offers = parse_offers(fetch(session))
             print(f"{now:%H:%M:%S} offerte lette: {len(offers)}")
             for o in offers:
-                print(f"   {o['condition']!r} {o['price_text']} {o['seller']}")
+                print(f"   {o['condition']!r} | {o['price_text']!r} | {o['seller']!r}")
 
             # Heartbeat giornaliero (~08:00 ora italiana in inverno)
             if first and now.hour == 7 and now.minute < 5:
@@ -133,6 +169,11 @@ def main() -> None:
             for o in offers:
                 if not WANTED.search(o["condition"].lower()):
                     continue
+                if o["price"] is None and not debug_printed:
+                    # Aiuta a capire come Amazon scrive il prezzo
+                    print("   PREZZO NON LETTO, HTML dell'offerta:")
+                    print(o["html"][:1500])
+                    debug_printed = True
                 # Se il prezzo non è leggibile avvisa comunque, per non perdere l'offerta
                 if o["price"] is not None and o["price"] > MAX_PRICE:
                     continue
@@ -140,9 +181,10 @@ def main() -> None:
                 if key in seen:
                     continue
                 seen.add(key)
+                price_line = o["price_text"] or "non letto"
                 notify(
                     f"🔔 {o['condition']}\n"
-                    f"Prezzo: {o['price_text']}\n"
+                    f"Prezzo: {price_line}\n"
                     f"Venditore: {o['seller']}\n"
                     f"{PRODUCT_URL}"
                 )
