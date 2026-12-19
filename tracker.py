@@ -19,6 +19,11 @@ from datetime import datetime, timezone
 import requests
 from bs4 import BeautifulSoup
 
+try:
+    from curl_cffi import requests as cffi_requests  # imita l'impronta TLS di Chrome
+except ImportError:
+    cffi_requests = None
+
 ASIN = os.environ["ASIN"].strip()
 DOMAIN = os.environ.get("AMAZON_DOMAIN", "www.amazon.it")
 TG_TOKEN = os.environ["TELEGRAM_TOKEN"]
@@ -119,19 +124,28 @@ def notify(text: str) -> None:
         print("Telegram error:", exc)
 
 
-HEADERS = {
-    "User-Agent": USER_AGENTS[0],
+BASE_HEADERS = {
     "Accept-Language": "it-IT,it;q=0.9,en;q=0.5",
-    "Accept": "text/html,*/*;q=0.8",
     "Referer": f"https://{DOMAIN}/dp/{ASIN}",
 }
+
+
+def make_session():
+    """Sessione HTTP e header. Preferisce curl_cffi (impronta di Chrome)."""
+    if cffi_requests is not None:
+        return cffi_requests.Session(impersonate="chrome"), dict(BASE_HEADERS)
+    headers = dict(BASE_HEADERS)
+    headers["User-Agent"] = USER_AGENTS[0]
+    headers["Accept"] = "text/html,*/*;q=0.8"
+    return requests.Session(), headers
+
 
 _snippet_printed = False
 
 
-def fetch(session: requests.Session) -> str:
+def fetch(session, headers: dict) -> str:
     global _snippet_printed
-    resp = session.get(URL, headers=HEADERS, timeout=20)
+    resp = session.get(URL, headers=headers, timeout=20)
     body = resp.text
     if resp.status_code != 200 or "captcha" in body.lower():
         if not _snippet_printed:  # una sola volta per run, serve per la diagnosi
@@ -170,12 +184,13 @@ def main() -> None:
     seen: set[tuple] = set()
     successes = 0
     debug_printed = False
-    session = requests.Session()
+    session, headers = make_session()
+    print("client HTTP:", "curl_cffi (impronta Chrome)" if cffi_requests else "requests (curl_cffi non installato)")
 
     while True:
         now = datetime.now(timezone.utc)
         try:
-            offers = parse_offers(fetch(session))
+            offers = parse_offers(fetch(session, headers))
             successes += 1
             print(f"{now:%H:%M:%S} offerte lette: {len(offers)}")
             for o in offers:
@@ -209,8 +224,8 @@ def main() -> None:
                 )
         except Blocked as exc:
             print(f"{now:%H:%M:%S} bloccato: {exc}")
-        except requests.RequestException as exc:
-            print(f"{now:%H:%M:%S} errore di rete: {exc}")
+        except Exception as exc:  # errori di rete (requests o curl_cffi)
+            print(f"{now:%H:%M:%S} errore di rete: {exc!r}")
 
         if time.time() - start + INTERVAL > LOOP_SECONDS:
             break
