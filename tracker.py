@@ -1,10 +1,11 @@
 """Amazon used-offer tracker: avvisa su Telegram se compare un'offerta
-"Usato - Come nuovo" (o "Eccellente") per l'ASIN indicato.
+"Usato - Come nuovo" (o "Eccellente") sotto un prezzo massimo.
 
 Variabili d'ambiente:
   ASIN               obbligatoria
   TELEGRAM_TOKEN     obbligatoria (da @BotFather)
   TELEGRAM_CHAT_ID   obbligatoria
+  MAX_PRICE          prezzo massimo in euro (default 550)
   AMAZON_DOMAIN      default www.amazon.it
   LOOP_SECONDS       durata del ciclo di controllo (default 270)
   INTERVAL_SECONDS   pausa tra due controlli (default 40)
@@ -22,17 +23,19 @@ ASIN = os.environ["ASIN"].strip()
 DOMAIN = os.environ.get("AMAZON_DOMAIN", "www.amazon.it")
 TG_TOKEN = os.environ["TELEGRAM_TOKEN"]
 TG_CHAT = os.environ["TELEGRAM_CHAT_ID"]
+MAX_PRICE = float(os.environ.get("MAX_PRICE", "550"))
 LOOP_SECONDS = int(os.environ.get("LOOP_SECONDS", "270"))
 INTERVAL = int(os.environ.get("INTERVAL_SECONDS", "40"))
 
 # Condizioni accettate, confrontate col titolo dell'offerta (minuscolo)
-WANTED = re.compile(r"come nuovo|eccellente")
+WANTED = re.compile(r"come nuovo|eccellente|like new|excellent")
 
 URL = (
     f"https://{DOMAIN}/gp/product/ajax/aodAjaxMain/ref=dp_aod_ALL_mbc"
     f"?asin={ASIN}&pc=dp&experienceId=aodAjaxMain"
 )
-PRODUCT_URL = f"https://{DOMAIN}/dp/{ASIN}"
+# Il link nel messaggio apre direttamente il pannello con tutte le offerte
+PRODUCT_URL = f"https://{DOMAIN}/dp/{ASIN}?aod=1"
 
 HEADERS = {
     "User-Agent": (
@@ -41,12 +44,29 @@ HEADERS = {
     ),
     "Accept-Language": "it-IT,it;q=0.9,en;q=0.5",
     "Accept": "text/html,*/*;q=0.8",
-    "Referer": PRODUCT_URL,
+    "Referer": f"https://{DOMAIN}/dp/{ASIN}",
 }
 
 
 class Blocked(Exception):
     pass
+
+
+def parse_price(text: str):
+    """'1.159,99 €' o '€1,159.99' -> 1159.99; None se non leggibile."""
+    m = re.search(r"\d[\d.,\s\u00a0]*", text)
+    if not m:
+        return None
+    s = m.group(0).replace("\u00a0", "").replace(" ", "").rstrip(".,")
+    last = max(s.rfind(","), s.rfind("."))
+    if last != -1 and len(s) - last - 1 in (1, 2):
+        s = re.sub(r"[.,]", "", s[:last]) + "." + s[last + 1:]
+    else:
+        s = re.sub(r"[.,]", "", s)
+    try:
+        return float(s)
+    except ValueError:
+        return None
 
 
 def notify(text: str) -> None:
@@ -78,12 +98,14 @@ def parse_offers(html: str) -> list[dict]:
     for block in soup.select("#aod-pinned-offer, #aod-offer"):
         head = block.select_one("#aod-offer-heading")
         condition = head.get_text(" ", strip=True) if head else ""
-        price = block.select_one(".a-price .a-offscreen")
+        price_el = block.select_one(".a-price .a-offscreen")
+        price_text = price_el.get_text(strip=True) if price_el else "?"
         seller = block.select_one("#aod-offer-soldBy a, #aod-offer-soldBy span.a-size-small")
         offers.append(
             {
                 "condition": condition,
-                "price": price.get_text(strip=True) if price else "?",
+                "price_text": price_text,
+                "price": parse_price(price_text),
                 "seller": seller.get_text(strip=True) if seller else "?",
             }
         )
@@ -101,21 +123,29 @@ def main() -> None:
         try:
             offers = parse_offers(fetch(session))
             print(f"{now:%H:%M:%S} offerte lette: {len(offers)}")
+            for o in offers:
+                print(f"   {o['condition']!r} {o['price_text']} {o['seller']}")
 
             # Heartbeat giornaliero (~08:00 ora italiana in inverno)
             if first and now.hour == 7 and now.minute < 5:
                 notify(f"✅ Tracker attivo. Offerte lette ora: {len(offers)}")
 
             for o in offers:
-                key = (o["condition"], o["price"], o["seller"])
-                if WANTED.search(o["condition"].lower()) and key not in seen:
-                    seen.add(key)
-                    notify(
-                        f"🔔 {o['condition']}\n"
-                        f"Prezzo: {o['price']}\n"
-                        f"Venditore: {o['seller']}\n"
-                        f"{PRODUCT_URL}"
-                    )
+                if not WANTED.search(o["condition"].lower()):
+                    continue
+                # Se il prezzo non è leggibile avvisa comunque, per non perdere l'offerta
+                if o["price"] is not None and o["price"] > MAX_PRICE:
+                    continue
+                key = (o["condition"], o["price_text"], o["seller"])
+                if key in seen:
+                    continue
+                seen.add(key)
+                notify(
+                    f"🔔 {o['condition']}\n"
+                    f"Prezzo: {o['price_text']}\n"
+                    f"Venditore: {o['seller']}\n"
+                    f"{PRODUCT_URL}"
+                )
         except Blocked as exc:
             print(f"{now:%H:%M:%S} bloccato: {exc}")
             # Un solo avviso all'ora, per non intasare la chat
