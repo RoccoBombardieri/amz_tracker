@@ -26,7 +26,6 @@ TG_CHAT = os.environ["TELEGRAM_CHAT_ID"]
 MAX_PRICE = float(os.environ.get("MAX_PRICE", "550"))
 LOOP_SECONDS = int(os.environ.get("LOOP_SECONDS", "270"))
 INTERVAL = int(os.environ.get("INTERVAL_SECONDS", "40"))
-RETRIES = 3  # tentativi per ogni controllo, con sessione e User-Agent nuovi
 
 # Condizioni accettate, confrontate col titolo dell'offerta (minuscolo)
 WANTED = re.compile(r"come nuovo|eccellente|like new|excellent")
@@ -120,32 +119,42 @@ def notify(text: str) -> None:
         print("Telegram error:", exc)
 
 
-def fetch_once() -> str:
-    session = requests.Session()
-    headers = {
-        "User-Agent": random.choice(USER_AGENTS),
-        "Accept-Language": "it-IT,it;q=0.9,en;q=0.5",
-        "Accept": "text/html,*/*;q=0.8",
-        "Referer": f"https://{DOMAIN}/dp/{ASIN}",
-    }
-    resp = session.get(URL, headers=headers, timeout=20)
+def new_session() -> requests.Session:
+    s = requests.Session()
+    s.headers.update(
+        {
+            "User-Agent": random.choice(USER_AGENTS),
+            "Accept-Language": "it-IT,it;q=0.9,en;q=0.5",
+            "Accept": "text/html,*/*;q=0.8",
+        }
+    )
+    return s
+
+
+def warm_up(session: requests.Session) -> None:
+    """Visita la pagina prodotto come farebbe un browser, per ottenere i cookie."""
+    try:
+        r = session.get(f"https://{DOMAIN}/dp/{ASIN}", timeout=20)
+        print(f"   warm-up pagina prodotto: HTTP {r.status_code}")
+    except requests.RequestException as exc:
+        print(f"   warm-up fallito: {exc}")
+
+
+_snippet_printed = False
+
+
+def fetch(session: requests.Session) -> str:
+    global _snippet_printed
+    resp = session.get(
+        URL, headers={"Referer": f"https://{DOMAIN}/dp/{ASIN}"}, timeout=20
+    )
     body = resp.text
     if resp.status_code != 200 or "captcha" in body.lower():
+        if not _snippet_printed:  # una sola volta per run, serve per la diagnosi
+            print("   inizio risposta di blocco:", clean(body)[:200])
+            _snippet_printed = True
         raise Blocked(f"HTTP {resp.status_code}")
     return body
-
-
-def fetch_with_retry() -> str:
-    """Se Amazon risponde 503, riprova con sessione e User-Agent nuovi."""
-    last = None
-    for attempt in range(RETRIES):
-        try:
-            return fetch_once()
-        except Blocked as exc:
-            last = exc
-            if attempt < RETRIES - 1:
-                time.sleep(random.uniform(6, 12))
-    raise last
 
 
 def parse_offers(html: str) -> list[dict]:
@@ -176,13 +185,17 @@ def main() -> None:
     heartbeat_due = run_start.hour == 7 and run_start.minute < 5
     seen: set[tuple] = set()
     successes = 0
+    blocks_in_row = 0
     debug_printed = False
+    session = new_session()
+    warm_up(session)
 
     while True:
         now = datetime.now(timezone.utc)
         try:
-            offers = parse_offers(fetch_with_retry())
+            offers = parse_offers(fetch(session))
             successes += 1
+            blocks_in_row = 0
             print(f"{now:%H:%M:%S} offerte lette: {len(offers)}")
             for o in offers:
                 print(f"   {o['condition']!r} | {o['price_text']!r} | {o['seller']!r}")
@@ -214,7 +227,12 @@ def main() -> None:
                     f"{PRODUCT_URL}"
                 )
         except Blocked as exc:
-            print(f"{now:%H:%M:%S} bloccato dopo {RETRIES} tentativi: {exc}")
+            print(f"{now:%H:%M:%S} bloccato: {exc}")
+            blocks_in_row += 1
+            if blocks_in_row >= 2:  # riparte da una sessione pulita
+                session = new_session()
+                warm_up(session)
+                blocks_in_row = 0
         except requests.RequestException as exc:
             print(f"{now:%H:%M:%S} errore di rete: {exc}")
 
