@@ -26,6 +26,7 @@ TG_CHAT = os.environ["TELEGRAM_CHAT_ID"]
 MAX_PRICE = float(os.environ.get("MAX_PRICE", "550"))
 LOOP_SECONDS = int(os.environ.get("LOOP_SECONDS", "270"))
 INTERVAL = int(os.environ.get("INTERVAL_SECONDS", "40"))
+RETRIES = 3  # tentativi per ogni controllo, con sessione e User-Agent nuovi
 
 # Condizioni accettate, confrontate col titolo dell'offerta (minuscolo)
 WANTED = re.compile(r"come nuovo|eccellente|like new|excellent")
@@ -37,15 +38,13 @@ URL = (
 # Il link nel messaggio apre direttamente il pannello con tutte le offerte
 PRODUCT_URL = f"https://{DOMAIN}/dp/{ASIN}?aod=1"
 
-HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-        "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-    ),
-    "Accept-Language": "it-IT,it;q=0.9,en;q=0.5",
-    "Accept": "text/html,*/*;q=0.8",
-    "Referer": f"https://{DOMAIN}/dp/{ASIN}",
-}
+USER_AGENTS = [
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 "
+    "(KHTML, like Gecko) Version/17.4 Safari/605.1.15",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:125.0) Gecko/20100101 Firefox/125.0",
+]
 
 SELLER_LABELS = {"venditore", "venduto da", "sold by", "spedito da", "dispatches from"}
 PRICE_IN_TEXT = re.compile(r"\d[\d.\s\u00a0]*,\d{2}\s*€|€\s*\d[\d.,\s\u00a0]*")
@@ -121,12 +120,32 @@ def notify(text: str) -> None:
         print("Telegram error:", exc)
 
 
-def fetch(session: requests.Session) -> str:
-    resp = session.get(URL, headers=HEADERS, timeout=20)
+def fetch_once() -> str:
+    session = requests.Session()
+    headers = {
+        "User-Agent": random.choice(USER_AGENTS),
+        "Accept-Language": "it-IT,it;q=0.9,en;q=0.5",
+        "Accept": "text/html,*/*;q=0.8",
+        "Referer": f"https://{DOMAIN}/dp/{ASIN}",
+    }
+    resp = session.get(URL, headers=headers, timeout=20)
     body = resp.text
     if resp.status_code != 200 or "captcha" in body.lower():
         raise Blocked(f"HTTP {resp.status_code}")
     return body
+
+
+def fetch_with_retry() -> str:
+    """Se Amazon risponde 503, riprova con sessione e User-Agent nuovi."""
+    last = None
+    for attempt in range(RETRIES):
+        try:
+            return fetch_once()
+        except Blocked as exc:
+            last = exc
+            if attempt < RETRIES - 1:
+                time.sleep(random.uniform(6, 12))
+    raise last
 
 
 def parse_offers(html: str) -> list[dict]:
@@ -134,10 +153,13 @@ def parse_offers(html: str) -> list[dict]:
     offers = []
     for block in soup.select("#aod-pinned-offer, #aod-offer"):
         head = block.select_one("#aod-offer-heading")
+        condition = clean(head.get_text(" ")) if head else ""
         price_text = find_price(block)
+        if not condition and not price_text:
+            continue  # blocco vuoto (segnaposto)
         offers.append(
             {
-                "condition": clean(head.get_text(" ")) if head else "",
+                "condition": condition,
                 "price_text": price_text,
                 "price": parse_price(price_text),
                 "seller": find_seller(block),
@@ -148,23 +170,26 @@ def parse_offers(html: str) -> list[dict]:
 
 
 def main() -> None:
-    session = requests.Session()
     start = time.time()
+    run_start = datetime.now(timezone.utc)
+    # Messaggio "Tracker attivo" una volta al giorno (~08:00 ora italiana in inverno)
+    heartbeat_due = run_start.hour == 7 and run_start.minute < 5
     seen: set[tuple] = set()
-    first = True
+    successes = 0
     debug_printed = False
 
     while True:
         now = datetime.now(timezone.utc)
         try:
-            offers = parse_offers(fetch(session))
+            offers = parse_offers(fetch_with_retry())
+            successes += 1
             print(f"{now:%H:%M:%S} offerte lette: {len(offers)}")
             for o in offers:
                 print(f"   {o['condition']!r} | {o['price_text']!r} | {o['seller']!r}")
 
-            # Heartbeat giornaliero (~08:00 ora italiana in inverno)
-            if first and now.hour == 7 and now.minute < 5:
+            if heartbeat_due:
                 notify(f"✅ Tracker attivo. Offerte lette ora: {len(offers)}")
+                heartbeat_due = False
 
             for o in offers:
                 if not WANTED.search(o["condition"].lower()):
@@ -189,17 +214,17 @@ def main() -> None:
                     f"{PRODUCT_URL}"
                 )
         except Blocked as exc:
-            print(f"{now:%H:%M:%S} bloccato: {exc}")
-            # Un solo avviso all'ora, per non intasare la chat
-            if first and now.minute < 5:
-                notify(f"⚠️ Amazon sta bloccando le richieste ({exc}).")
+            print(f"{now:%H:%M:%S} bloccato dopo {RETRIES} tentativi: {exc}")
         except requests.RequestException as exc:
             print(f"{now:%H:%M:%S} errore di rete: {exc}")
 
-        first = False
         if time.time() - start + INTERVAL > LOOP_SECONDS:
             break
         time.sleep(max(5, INTERVAL + random.uniform(-5, 5)))
+
+    # Avviso solo se TUTTI i controlli del run sono falliti, al massimo una volta all'ora
+    if successes == 0 and run_start.minute < 5:
+        notify("⚠️ Amazon sta bloccando tutte le richieste: il tracker è cieco.")
 
 
 if __name__ == "__main__":
